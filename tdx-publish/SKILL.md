@@ -168,6 +168,53 @@ tdxjyframingmodule, tdxoemhqmodule, tdxoemjymodule, tdxweex
 **可选参数:**
 - `--dry-run`: 模拟执行，不提交 Git，不触发 Jenkins
 - `--skip-jenkins`: 仅更新模板并提交 Git
+- `--pack`: AAR 发布成功后继续触发 APK 打包
+- `--only-pack`: 跳过 AAR，只触发 APK 打包
+
+### `--pack` / `--only-pack` 参数前置校验（必须在任何构建前执行）
+
+**⚠️ 关键规则：只要用户输入包含 `--pack` 或 `--only-pack`，必须在触发 Jenkins AAR 或 TFS Build 之前检查 APK 打包参数是否齐全。**
+
+APK 打包必需参数：
+
+| 参数 | 说明 | 示例 |
+|------|------|------|
+| `app_project` | TFS App 工程名 | `AppCCGR` |
+| `app_branch` | App 打包分支 | `成长层新框架` |
+| `app_type` | 打包类型 | `Appbeta` |
+| `definition_id` | TFS Build Definition ID | `403` |
+
+如果用户命令包含 `--pack`，但缺少上述任意参数，**不得先触发 AAR 构建**，必须立即询问用户补齐：
+
+```text
+检测到本次包含 --pack，需要在 AAR 发布成功后继续 APK 打包。
+请先提供 APK 打包参数：
+
+工程=
+分支=
+类型=
+定义ID=
+
+例如：
+工程=AppCCGR
+分支=成长层新框架
+类型=Appbeta
+定义ID=403
+```
+
+用户补齐后，执行顺序必须是：
+
+```text
+APK 参数确认完成
+↓
+AAR 发布 / Jenkins 构建
+↓
+AAR 成功后自动触发 TFS APK 打包
+↓
+等待 APK 构建完成并主动返回 AAR/APK 产物地址
+```
+
+如果用户明确说“继续用上次参数”，可复用当前会话中最近一次成功确认过的 APK 参数；但如果当前会话没有历史参数，仍必须询问。
 
 ---
 
@@ -610,6 +657,58 @@ done
 ```
 
 **⚠️ 关键：VERSION 参数必须明确传递，不能为空！**
+
+### Step 9a: APK 打包轮询与主动通知（--pack / --only-pack 必须执行）
+
+**⚠️ 关键规则：一旦已经触发 TFS APK 打包，AI 必须负责等待到明确终态，并主动告知用户结果。**
+
+TFS Build 终态：
+
+```text
+completed + succeeded   → 打包成功，必须继续解析 APK 地址并主动返回
+completed + failed      → 打包失败，必须查询 timeline/logs 并主动返回失败摘要
+completed + canceled    → 打包取消，必须主动说明
+```
+
+轮询要求：
+
+1. 触发 TFS Build 后，立即记录并向用户展示：
+   - `Build ID`
+   - `Build Number`
+   - `Project`
+   - `Branch`
+   - `Definition ID`
+2. 必须持续轮询到 `status=completed`，不要在仍为 `inProgress` 时直接结束最终回复。
+3. 如果受工具单次超时限制，允许分段轮询；但每段结束时如果仍未完成，应继续下一段，除非用户明确要求停止。
+4. 如果必须暂时停止等待，最终回复必须明确说明：
+   - 当前仍未完成
+   - Build ID / Build Number
+   - 用户可说“继续等待”继续查询
+5. 一旦后续查询发现构建已完成，必须立即主动返回最终结果，不能只等待用户追问“还没有完成吗”。
+6. 成功后必须解析 APK 地址：
+   - 优先查 TFS artifacts API
+   - artifacts 为空时查 timeline/logs，解析 `Deploying artifact: http...apk`
+
+推荐使用只读脚本：
+
+```bash
+npm run tfs:logs -- \
+  http://192.168.40.200:8080 \
+  OpenSDK \
+  ${PROJECT} \
+  "$TFS_USER" \
+  "$TFS_PASSWORD" \
+  ${BUILD_ID} \
+  120
+```
+
+该脚本会输出：
+
+```text
+STATUS:completed
+RESULT:succeeded
+APK_URL:http://...apk
+```
 
 ### Step 9b: APK 打包产物地址获取（--pack / --only-pack 必须执行）
 

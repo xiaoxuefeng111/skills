@@ -10,7 +10,9 @@
     "tfs:status": "node scripts/tfs-status.js",
     "tfs:monitor": "node scripts/tfs-monitor.js",
     "tfs:poll": "node scripts/tfs-poll.js",
-    "tfs:artifacts": "node scripts/tfs-artifacts.js"
+    "tfs:artifacts": "node scripts/tfs-artifacts.js",
+    "tfs:logs": "node scripts/tfs-log-summary.js",
+    "jenkins:logs": "node scripts/jenkins-log-summary.js"
   },
   "dependencies": {
     "axios-ntlm": "^1.4.4"
