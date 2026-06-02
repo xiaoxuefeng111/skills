@@ -1,0 +1,18 @@
+{
+  "name": "tdx-publish-skill",
+  "version": "2.1.0",
+  "private": true,
+  "description": "SpectrAI skill for AAR publishing and TFS/Jenkins build automation.",
+  "type": "commonjs",
+  "scripts": {
+    "tfs:build": "node scripts/tfs-build.js",
+    "tfs:defs": "node scripts/tfs-definitions.js",
+    "tfs:status": "node scripts/tfs-status.js",
+    "tfs:monitor": "node scripts/tfs-monitor.js",
+    "tfs:poll": "node scripts/tfs-poll.js",
+    "tfs:artifacts": "node scripts/tfs-artifacts.js"
+  },
+  "dependencies": {
+    "axios-ntlm": "^1.4.4"
+  }
+}

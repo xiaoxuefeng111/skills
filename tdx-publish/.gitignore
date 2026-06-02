@@ -1,8 +1,14 @@
 # Dependencies
 node_modules/
 
+# Local environment / credentials
+.env
+.env.*
+!.env.example
+
 # Learning data (user specific)
 rules/*.json
+logs/usage-stats.json
 
 # Test artifacts
 tests/test-rules/

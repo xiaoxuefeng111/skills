@@ -611,6 +611,102 @@ done
 
 **⚠️ 关键：VERSION 参数必须明确传递，不能为空！**
 
+### Step 9b: APK 打包产物地址获取（--pack / --only-pack 必须执行）
+
+**⚠️ 重要：TFS 构建成功不代表标准 artifacts API 一定有产物。**
+
+在 App 工程打包完成后，必须按以下顺序获取 APK 下载地址：
+
+#### 优先级 1：查询 TFS 标准 artifacts API
+
+```bash
+# 查询标准构建产物
+curl -s \
+  "http://192.168.40.200:8080/tfs/OpenSDK/${PROJECT}/_apis/build/builds/${BUILD_ID}/artifacts?api-version=2.0"
+```
+
+如果返回 `value` 非空，优先使用：
+
+```text
+resource.downloadUrl 或 resource.url
+```
+
+#### 优先级 2：artifacts 为空时，从 timeline/logs 解析 APK URL
+
+如果 artifacts API 返回：
+
+```json
+{"count":0,"value":[]}
+```
+
+说明该流水线可能没有使用 TFS `Publish Build Artifacts`，而是由 Gradle/脚本上传到 Artifactory。此时必须继续查询构建日志：
+
+```bash
+# 1. 查询 timeline，获取 records[].log.id
+curl -s \
+  "http://192.168.40.200:8080/tfs/OpenSDK/${PROJECT}/_apis/build/builds/${BUILD_ID}/timeline?api-version=2.0"
+
+# 2. 下载每个日志
+curl -s \
+  "http://192.168.40.200:8080/tfs/OpenSDK/${PROJECT}/_apis/build/builds/${BUILD_ID}/logs/${LOG_ID}?api-version=2.0"
+
+# 3. 从日志中解析 APK 地址
+# 优先匹配：Deploying artifact: http...apk
+# 兜底匹配：任意 http...apk
+```
+
+日志中的典型格式：
+
+```text
+Deploying artifact: http://192.168.40.200:8081/artifactory/artifacts-tdx/app/CCGR/android/202606/tdxCCGR-gzbjs-debug/2.19-202606020816/tdxCCGR-gzbjs-debug-2.19-202606020816.apk
+```
+
+#### 推荐脚本
+
+项目提供只读查询脚本：
+
+```bash
+node scripts/tfs-artifacts.js \
+  http://192.168.40.200:8080 \
+  OpenSDK \
+  AppCCGR \
+  "$TFS_USER" \
+  "$TFS_PASSWORD" \
+  56437
+```
+
+或：
+
+```bash
+npm run tfs:artifacts -- \
+  http://192.168.40.200:8080 \
+  OpenSDK \
+  AppCCGR \
+  "$TFS_USER" \
+  "$TFS_PASSWORD" \
+  56437
+```
+
+输出字段：
+
+```text
+BUILD_ID:56437
+BUILD_NUMBER:20260602.1
+STATUS:completed
+RESULT:succeeded
+ARTIFACT_SOURCE:tfs-artifacts-api-empty
+INFO:标准 TFS artifacts 为空，开始从 timeline/logs 解析 APK URL
+ARTIFACT_SOURCE:tfs-build-logs
+APK_URL:http://...apk
+```
+
+#### 结论规则
+
+- 如果 `artifacts` 有值：返回 TFS artifact 下载地址。
+- 如果 `artifacts` 为空：必须从构建日志解析 `Deploying artifact: http...apk`。
+- 如果日志中存在多个 APK URL：去重后全部返回，并优先展示与当前 `PROJECT/类型/分支` 匹配的 APK。
+- 不要因为 `artifacts.count=0` 就判断“没有 APK 产物”。
+
 ### Step 10: 审计日志
 
 ```javascript
