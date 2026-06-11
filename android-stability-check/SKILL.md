@@ -39,6 +39,47 @@ adb devices
 adb shell pm path com.tdx.AndroidNewXN
 ```
 
+## 触发后的标准交互
+
+当用户只说“执行这个技能”“跑一下稳定性压测”“来个 Monkey 夜测”等，但没有给完整参数时，**不要直接开跑，也不要只丢一个命令**。应先给出“参数说明 + 常用跑法示例 + 推荐默认值”，再追问最少必要信息。
+
+### 第一步：先展示最小参数卡
+
+- `--pkg`：**必填**，目标 App 包名，例如 `com.tdx.AndroidNewXN`
+- 跑法建议四选一：
+  - 白天冒烟：`--count 1000`
+  - 夜间定时：`--duration-minutes 120`
+  - 长时间专项：`--duration-minutes 360`
+  - 中断续跑：`--resume .workbuddy/monkey_reports/<run_name>`
+- 可选增强：
+  - 需要登录恢复：`--login-config login_config.json`
+  - 不想重新拉起 App：`--no-launch`
+- 可选自定义：
+  - `--batch-size 1000`
+  - `--throttle 300`
+  - `--out-dir .workbuddy/monkey_reports`
+
+### 第二步：给出推荐追问模板
+
+```text
+我先确认 4 项，确认后就能直接给你最终命令：
+1. 包名（必填），例如 com.tdx.AndroidNewXN
+2. 跑法：
+   A. 冒烟 1000 事件
+   B. 夜测 120 分钟
+   C. 长稳 360 分钟
+   D. 从上次中断续跑
+3. 是否需要登录恢复（login_config.json）
+4. 是否沿用默认 batch-size=1000、throttle=300、out-dir=.workbuddy/monkey_reports
+```
+
+### 第三步：按已知信息最少追问
+
+- 已给 `--pkg`，但没说跑法：只补问跑法和可选项。
+- 已给跑法，但没给 `--pkg`：先补问包名。
+- 已给 `--resume`：默认沿用历史状态，但仍确认包名是否一致。
+- 如果用户明确说“按默认跑”，也要至少回显最终命令，让用户知道实际会怎么执行。
+
 ## 快速开始
 
 ### 1. 白天冒烟测试（推荐）
@@ -82,17 +123,17 @@ py scripts\monkey_runner.py --pkg com.tdx.AndroidNewXN --duration-minutes 120 --
 
 ## 参数说明
 
-| 参数 | 描述 | 默认值 | 建议 |
-|------|------|--------|------|
-| `--pkg` | 目标 App 包名 | 必填 | 例如 `com.tdx.AndroidNewXN` |
-| `--count` | Monkey 总事件数；未设置 `--duration-minutes` 时生效 | `50000` | 白天冒烟可用 `1000` |
-| `--duration-minutes` | 按时长运行，单位分钟；设置后优先于 `--count` | 不启用 | 夜间推荐 `120` |
-| `--batch-size` | 每批 Monkey 事件数；每批结束后检查前台和登录页 | `1000` | 保持 `1000` |
-| `--throttle` | 事件间隔，单位 ms | `300` | 默认 `300`，更接近真实用户 |
-| `--login-config` | 登录恢复配置 JSON 路径 | 不启用 | 需要登录恢复时配置 |
-| `--out-dir` | 报告输出目录 | `.workbuddy/monkey_reports` | 默认即可 |
-| `--resume` | 从已有运行目录继续，沿用已完成事件数和历史快照 | 不启用 | Monkey / ADB 中断后续跑时使用 |
-| `--launch / --no-launch` | 测试前是否启动目标 App | 启用 | 默认即可 |
+| 参数 | 描述 | 默认值 | 示例值 | 什么时候设置 |
+|------|------|--------|--------|----------------|
+| `--pkg` | 目标 App 包名 | 必填 | `com.tdx.AndroidNewXN` | 每次都要填 |
+| `--count` | Monkey 总事件数；未设置 `--duration-minutes` 时生效 | `50000` | `1000`、`50000` | 白天冒烟时常用 `1000` |
+| `--duration-minutes` | 按时长运行，单位分钟；设置后优先于 `--count` | 不启用 | `120`、`360` | 夜间巡检或长时间专项压测 |
+| `--batch-size` | 每批 Monkey 事件数；每批结束后检查前台和登录页 | `1000` | `1000`、`500` | 通常保持 `1000`；想更频繁检查可改小 |
+| `--throttle` | 事件间隔，单位 ms | `300` | `300`、`500` | 默认 `300`；设备较慢时可调大 |
+| `--login-config` | 登录恢复配置 JSON 路径 | 不启用 | `login_config.json` | 会掉登录页、需要自动恢复时启用 |
+| `--out-dir` | 报告输出目录 | `.workbuddy/monkey_reports` | `.workbuddy/monkey_reports` | 需要自定义产物目录时修改 |
+| `--resume` | 从已有运行目录继续，沿用已完成事件数和历史快照 | 不启用 | `.workbuddy/monkey_reports/<run_name>` | Monkey / ADB 中断后续跑 |
+| `--launch / --no-launch` | 测试前是否启动目标 App | 启用 | `--launch`、`--no-launch` | 默认 `--launch`；已手动拉起时可 `--no-launch` |
 
 ## 推荐配置
 

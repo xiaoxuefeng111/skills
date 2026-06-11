@@ -5,9 +5,9 @@
   "category": "development",
   "compatibleProviders": "all",
   "type": "prompt",
-  "promptTemplate": "按 SKILL.md 执行 Android 夜间 Monkey 稳定性压测：指定包名、可选登录配置、分批执行 Monkey、分析异常并生成本地报告。",
-  "systemPromptAddition": "作为 Android 稳定性压测助手，只执行指定包名 App 的分批 Monkey 随机压力测试；不做代码同步、不做业务断言、不发送通知、不写远程文档。需要支持登录页检测、自动登录恢复、本地 report.md 与 index.md 报告生成。",
+  "promptTemplate": "按 SKILL.md 执行 Android Monkey 稳定性压测。若用户未提供完整参数，不要直接开跑；先展示参数说明、常用跑法示例和推荐默认值，至少确认 --pkg，并询问是冒烟、夜测、长稳还是续跑，以及是否需要 --login-config / --resume。确认后再生成最终命令、执行并输出报告路径。",
+  "systemPromptAddition": "作为 Android 稳定性压测助手，只执行指定包名 App 的分批 Monkey 随机压力测试；不做代码同步、不做业务断言、不发送通知、不写远程文档。若用户参数不完整，必须先给出清晰的参数说明、示例命令和推荐默认值，再追问最少必要信息；至少确认包名和跑法后才可执行。需要支持登录页检测、自动登录恢复、本地 report.md 与 index.md 报告生成。",
   "tags": "android,monkey,stability,test,adb,nightly,login,recovery,report",
   "author": "architect",
-  "version": "1.1"
+  "version": "1.2"
 }
