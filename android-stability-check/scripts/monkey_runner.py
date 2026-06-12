@@ -17,6 +17,8 @@ RESULT_STOPPED_LOGIN_FAILED = "STOPPED_LOGIN_FAILED"
 RESULT_FAILED_WITH_APP_EXCEPTION = "FAILED_WITH_APP_EXCEPTION"
 EVENTS_INJECTED_PATTERN = re.compile(r"Events injected:\s*(\d+)", re.IGNORECASE)
 STATE_FILENAME = "state.json"
+DEFAULT_OUT_DIR = ".workbuddy/monkey_reports"
+DEFAULT_PROFILES_ROOT = Path(".workbuddy") / "monkey_profiles"
 
 EXCEPTION_PATTERNS = {
     "crash_count": re.compile(r"\bCRASH\b", re.IGNORECASE),
@@ -28,27 +30,115 @@ EXCEPTION_PATTERNS = {
     "input_event_eacces_count": re.compile(r"/dev/input/event\d+.*EACCES|EACCES.*?/dev/input/event\d+", re.IGNORECASE),
 }
 
+PROFILE_ARG_TO_KEY = {
+    "device": "device_serial",
+    "pkg": "pkg",
+    "count": "count",
+    "duration_minutes": "duration_minutes",
+    "batch_size": "batch_size",
+    "throttle": "throttle",
+    "login_config": "login_config",
+    "out_dir": "out_dir",
+    "launch": "launch",
+}
+
 
 def now_text():
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-
 def safe_name(value):
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_") or "unknown"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value)).strip("_") or "unknown"
 
+
+def build_profile_key(device_serial, pkg, run_kind):
+    return f"{device_serial}__{pkg}__{run_kind}"
+
+
+def resolve_profile_path(profile_ref, profiles_root=DEFAULT_PROFILES_ROOT):
+    root = Path(profiles_root)
+    candidate = Path(profile_ref)
+    if candidate.suffix.lower() == ".json" or candidate.is_absolute() or len(candidate.parts) > 1:
+        return candidate
+    return root / f"{profile_ref}.json"
+
+
+def save_profile(profile, profiles_root=DEFAULT_PROFILES_ROOT):
+    profile_data = dict(profile)
+    profile_key = profile_data.get("profile_key")
+    if not profile_key:
+        profile_key = build_profile_key(profile_data["device_serial"], profile_data["pkg"], profile_data["run_kind"])
+        profile_data["profile_key"] = profile_key
+    path = resolve_profile_path(profile_key, profiles_root=profiles_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profile_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def load_profile(profile_ref, profiles_root=DEFAULT_PROFILES_ROOT):
+    path = resolve_profile_path(profile_ref, profiles_root=profiles_root)
+    if not path.exists():
+        raise FileNotFoundError(f"profile not found: {path}")
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    required_keys = {"device_serial", "pkg", "run_kind"}
+    missing = sorted(required_keys - set(profile))
+    if missing:
+        raise ValueError(f"profile is invalid, missing fields: {', '.join(missing)}")
+    profile.setdefault("profile_key", path.stem)
+    return profile
+
+
+def derive_run_kind(args, profile=None):
+    if profile and profile.get("run_kind"):
+        return profile["run_kind"]
+    if getattr(args, "run_kind", None):
+        return args.run_kind
+    if getattr(args, "resume", None):
+        return "resume"
+    duration_minutes = getattr(args, "duration_minutes", None)
+    if duration_minutes is not None:
+        return "longrun" if float(duration_minutes) >= 360 else "nightly"
+    return "smoke"
+
+
+def merge_args_with_profile(args, profile, defaults):
+    merged = argparse.Namespace(**vars(args))
+    if profile:
+        for arg_name, profile_key in PROFILE_ARG_TO_KEY.items():
+            current_value = getattr(merged, arg_name, None)
+            default_value = getattr(defaults, arg_name, None)
+            if (current_value == default_value or current_value is None) and profile_key in profile:
+                setattr(merged, arg_name, profile[profile_key])
+        merged.profile_key = profile.get("profile_key")
+    else:
+        merged.profile_key = getattr(merged, "profile_key", None)
+    merged.run_kind = derive_run_kind(merged, profile)
+    return merged
+
+
+def validate_resume_profile_match(saved_state, profile):
+    comparisons = [
+        ("package", "pkg"),
+        ("device_serial", "device_serial"),
+        ("run_kind", "run_kind"),
+    ]
+    for state_key, profile_key in comparisons:
+        state_value = saved_state.get(state_key)
+        profile_value = profile.get(profile_key)
+        if state_value and profile_value and state_value != profile_value:
+            raise ValueError(
+                f"resume state mismatch for {state_key}: expected {state_value}, got {profile_value}"
+            )
 
 
 def get_state_path(run_dir):
     return Path(run_dir) / STATE_FILENAME
 
 
-
 def save_run_state(run_dir, state):
     state_path = get_state_path(run_dir)
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return state_path
-
 
 
 def load_run_state(run_dir):
@@ -58,10 +148,9 @@ def load_run_state(run_dir):
     return json.loads(state_path.read_text(encoding="utf-8"))
 
 
-
 def build_resume_context(args, saved_state):
     package_name = saved_state.get("package")
-    if package_name and package_name != args.pkg:
+    if package_name and args.pkg and package_name != args.pkg:
         raise ValueError(f"resume package mismatch: expected {package_name}, got {args.pkg}")
 
     run_mode = saved_state.get("run_mode") or ("duration" if args.duration_minutes else "count")
@@ -80,86 +169,68 @@ def build_resume_context(args, saved_state):
     return context
 
 
-
-def wait_for_device_state(expected_state="device", timeout=180, interval=3):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if get_adb_state() == expected_state:
-            return True
-        time.sleep(interval)
-    return get_adb_state() == expected_state
-
-
-
-def try_adb_reconnect(timeout=60):
-    adb("reconnect", timeout=timeout)
-    return wait_for_device_state("device", timeout=timeout, interval=3)
-
-
-
-def reboot_device_and_wait(timeout=240):
-    adb("reboot", timeout=30)
-    time.sleep(10)
-    return wait_for_device_state("device", timeout=timeout, interval=5)
-
-
-
-def attempt_failure_recovery(package_name, login_config, counters, log_file, failure_code):
-    adb_state = "offline" if failure_code == RESULT_STOPPED_DEVICE_OFFLINE else get_adb_state()
-    needs_transport_recovery = failure_code == RESULT_STOPPED_DEVICE_OFFLINE or adb_state != "device"
-
-    if needs_transport_recovery:
-        counters["adb_reconnect_count"] += 1
-        log_file.write(f"[{now_text()}] adb transport unstable, trying reconnect before reboot.\n")
-        log_file.flush()
-        if not try_adb_reconnect():
-            counters["device_reboot_count"] += 1
-            log_file.write(f"[{now_text()}] adb reconnect failed, rebooting device for recovery.\n")
-            log_file.flush()
-            if not reboot_device_and_wait():
-                return False
-
-    wake_device()
-    launch_package(package_name)
-    if not ensure_target_foreground(package_name, counters, log_file):
-        return False
-    return recover_login_if_needed(login_config, counters, log_file)
-
+def build_adb_command(*args, device_serial=None):
+    command = ["adb"]
+    if device_serial:
+        command.extend(["-s", device_serial])
+    command.extend(args)
+    return command
 
 
 def run_cmd(args, timeout=120, check=False):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=check)
 
 
-
-def adb(*args, timeout=120):
-    return run_cmd(["adb", *args], timeout=timeout)
-
+def adb(*args, device_serial=None, timeout=120):
+    return run_cmd(build_adb_command(*args, device_serial=device_serial), timeout=timeout)
 
 
 def require_adb():
     result = run_cmd(["adb", "version"], timeout=15)
     if result.returncode != 0:
-        raise RuntimeError("adb 不可用，请确认已安装 Android platform-tools 并配置 PATH。")
+        raise RuntimeError("adb 不可用，请确认已安装 Android platform-tools 并配置到 PATH。")
 
 
-
-def get_connected_device():
-    result = adb("devices", timeout=15)
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+def parse_adb_devices_output(output_text):
     devices = []
+    lines = [line.rstrip() for line in (output_text or "").splitlines() if line.strip()]
     for line in lines[1:]:
         parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            devices.append(parts[0])
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        if state != "device":
+            continue
+        model = next((part.split(":", 1)[1] for part in parts[2:] if part.startswith("model:")), serial)
+        label = model.replace("_", " ")
+        devices.append({
+            "serial": serial,
+            "state": state,
+            "label": label,
+            "raw": line,
+        })
+    return devices
+
+
+def get_connected_devices():
+    result = adb("devices", "-l", timeout=15)
+    return parse_adb_devices_output(result.stdout)
+
+
+def get_connected_device(device_serial=None):
+    devices = get_connected_devices()
+    if device_serial:
+        for device in devices:
+            if device["serial"] == device_serial:
+                return device_serial
+        raise RuntimeError(f"指定设备不可用：{device_serial}")
     if not devices:
         raise RuntimeError("未检测到可用 Android 设备，请确认设备已连接并授权 adb。")
-    return devices[0]
+    return devices[0]["serial"]
 
 
-
-def get_adb_state():
-    result = adb("get-state", timeout=15)
+def get_adb_state(device_serial=None):
+    result = adb("get-state", timeout=15, device_serial=device_serial)
     text = (result.stdout or result.stderr or "").strip()
     if result.returncode == 0 and text:
         return text.splitlines()[-1].strip()
@@ -171,33 +242,55 @@ def get_adb_state():
     return ""
 
 
+def wait_for_device_state(expected_state="device", timeout=180, interval=3, device_serial=None):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if get_adb_state(device_serial=device_serial) == expected_state:
+            return True
+        time.sleep(interval)
+    return get_adb_state(device_serial=device_serial) == expected_state
 
-def get_device_info():
-    model = adb("shell", "getprop", "ro.product.model", timeout=15).stdout.strip()
-    version = adb("shell", "getprop", "ro.build.version.release", timeout=15).stdout.strip()
-    sdk = adb("shell", "getprop", "ro.build.version.sdk", timeout=15).stdout.strip()
-    return f"{model or 'Unknown'} Android {version or '?'} (SDK {sdk or '?'})"
+
+def try_adb_reconnect(timeout=60, device_serial=None):
+    adb("reconnect", timeout=timeout, device_serial=device_serial)
+    return wait_for_device_state("device", timeout=timeout, interval=3, device_serial=device_serial)
 
 
+def reboot_device_and_wait(timeout=240, device_serial=None):
+    adb("reboot", timeout=30, device_serial=device_serial)
+    time.sleep(10)
+    return wait_for_device_state("device", timeout=timeout, interval=5, device_serial=device_serial)
 
-def ensure_package_installed(package_name):
-    result = adb("shell", "pm", "path", package_name, timeout=30)
+
+def get_device_info(device_serial=None):
+    model = adb("shell", "getprop", "ro.product.model", timeout=15, device_serial=device_serial).stdout.strip()
+    version = adb("shell", "getprop", "ro.build.version.release", timeout=15, device_serial=device_serial).stdout.strip()
+    sdk = adb("shell", "getprop", "ro.build.version.sdk", timeout=15, device_serial=device_serial).stdout.strip()
+    prefix = model or "Unknown"
+    if device_serial:
+        prefix = f"{prefix} [{device_serial}]"
+    return f"{prefix} Android {version or '?'} (SDK {sdk or '?'})"
+
+
+def ensure_package_installed(package_name, device_serial=None):
+    result = adb("shell", "pm", "path", package_name, timeout=30, device_serial=device_serial)
     if result.returncode != 0 or not result.stdout.strip():
         raise RuntimeError(f"目标包名未安装或不可访问：{package_name}")
 
 
-
-def wake_device():
-    adb("shell", "input", "keyevent", "224", timeout=15)
+def wake_device(device_serial=None):
+    adb("shell", "input", "keyevent", "224", timeout=15, device_serial=device_serial)
     time.sleep(0.5)
-    adb("shell", "input", "keyevent", "82", timeout=15)
+    adb("shell", "input", "keyevent", "82", timeout=15, device_serial=device_serial)
 
 
-
-def launch_package(package_name):
-    adb("shell", "monkey", "-p", package_name, "-c", "android.intent.category.LAUNCHER", "1", timeout=30)
+def launch_package(package_name, device_serial=None):
+    adb(
+        "shell", "monkey", "-p", package_name, "-c", "android.intent.category.LAUNCHER", "1",
+        timeout=30,
+        device_serial=device_serial,
+    )
     time.sleep(2)
-
 
 
 def parse_foreground_package(dumpsys_text):
@@ -214,23 +307,20 @@ def parse_foreground_package(dumpsys_text):
     return ""
 
 
-
-def get_foreground_package():
-    result = adb("shell", "dumpsys", "activity", "activities", timeout=30)
+def get_foreground_package(device_serial=None):
+    result = adb("shell", "dumpsys", "activity", "activities", timeout=30, device_serial=device_serial)
     return parse_foreground_package(result.stdout or "")
 
 
-
-def ensure_target_foreground(package_name, counters, log_file):
-    foreground = get_foreground_package()
+def ensure_target_foreground(package_name, counters, log_file, device_serial=None):
+    foreground = get_foreground_package(device_serial=device_serial)
     if foreground == package_name:
         return True
     counters["foreground_recovery_count"] += 1
     log_file.write(f"[{now_text()}] 前台应用偏离目标：{foreground or 'unknown'}，拉回 {package_name}。\n")
     log_file.flush()
-    launch_package(package_name)
-    return get_foreground_package() == package_name
-
+    launch_package(package_name, device_serial=device_serial)
+    return get_foreground_package(device_serial=device_serial) == package_name
 
 
 def load_login_config(path):
@@ -242,7 +332,6 @@ def load_login_config(path):
     config.setdefault("success_keywords", [])
     config.setdefault("steps", [])
     return config
-
 
 
 def expand_login_steps(config):
@@ -257,49 +346,42 @@ def expand_login_steps(config):
     return expanded
 
 
-
-def dump_ui_text():
+def dump_ui_text(device_serial=None):
     remote_path = "/sdcard/window.xml"
-    adb("shell", "uiautomator", "dump", remote_path, timeout=30)
-    result = adb("exec-out", "cat", remote_path, timeout=30)
+    adb("shell", "uiautomator", "dump", remote_path, timeout=30, device_serial=device_serial)
+    result = adb("exec-out", "cat", remote_path, timeout=30, device_serial=device_serial)
     return result.stdout or ""
-
 
 
 def contains_any_keyword(text, keywords):
     return any(keyword and keyword in text for keyword in keywords)
 
 
-
-def is_login_page(config):
+def is_login_page(config, device_serial=None):
     if not config:
         return False
-    ui_text = dump_ui_text()
+    ui_text = dump_ui_text(device_serial=device_serial)
     return contains_any_keyword(ui_text, config.get("login_keywords", []))
 
 
-
-def is_login_success(config):
+def is_login_success(config, device_serial=None):
     if not config:
         return True
     success_keywords = config.get("success_keywords", [])
     if not success_keywords:
-        return not is_login_page(config)
-    ui_text = dump_ui_text()
+        return not is_login_page(config, device_serial=device_serial)
+    ui_text = dump_ui_text(device_serial=device_serial)
     if contains_any_keyword(ui_text, success_keywords):
         return True
     return not contains_any_keyword(ui_text, config.get("login_keywords", []))
 
 
-
-def adb_input_text(text):
-    # adb input text 对空格和特殊字符支持有限；这里做基础转义，复杂账号建议使用简单测试账号。
+def adb_input_text(text, device_serial=None):
     escaped = shlex.quote(text).replace(" ", "%s")
-    adb("shell", "input", "text", escaped, timeout=30)
+    adb("shell", "input", "text", escaped, timeout=30, device_serial=device_serial)
 
 
-
-def execute_login_steps(config, log_file):
+def execute_login_steps(config, log_file, device_serial=None):
     for step in expand_login_steps(config):
         action = step.get("action")
         log_file.write(f"[login] action={action}, step={step}\n")
@@ -307,21 +389,20 @@ def execute_login_steps(config, log_file):
         if action == "wait":
             time.sleep(float(step.get("seconds", 1)))
         elif action == "tap":
-            adb("shell", "input", "tap", str(step["x"]), str(step["y"]), timeout=30)
+            adb("shell", "input", "tap", str(step["x"]), str(step["y"]), timeout=30, device_serial=device_serial)
         elif action == "input":
-            adb_input_text(str(step.get("text", "")))
+            adb_input_text(str(step.get("text", "")), device_serial=device_serial)
         elif action == "keyevent":
-            adb("shell", "input", "keyevent", str(step["keycode"]), timeout=30)
+            adb("shell", "input", "keyevent", str(step["keycode"]), timeout=30, device_serial=device_serial)
         else:
             raise ValueError(f"不支持的登录动作：{action}")
         time.sleep(float(step.get("after", 0.5)))
 
 
-
-def recover_login_if_needed(config, counters, log_file):
+def recover_login_if_needed(config, counters, log_file, device_serial=None):
     if not config:
         return True
-    if not is_login_page(config):
+    if not is_login_page(config, device_serial=device_serial):
         return True
 
     counters["login_detected_count"] += 1
@@ -329,10 +410,10 @@ def recover_login_if_needed(config, counters, log_file):
     log_file.write(f"[{now_text()}] 检测到登录页，开始执行登录恢复。\n")
     log_file.flush()
 
-    execute_login_steps(config, log_file)
+    execute_login_steps(config, log_file, device_serial=device_serial)
     time.sleep(float(config.get("post_login_wait", 3)))
 
-    if is_login_success(config):
+    if is_login_success(config, device_serial=device_serial):
         counters["login_success_count"] += 1
         log_file.write(f"[{now_text()}] 登录恢复成功。\n")
         return True
@@ -342,13 +423,33 @@ def recover_login_if_needed(config, counters, log_file):
     return False
 
 
+def attempt_failure_recovery(package_name, login_config, counters, log_file, failure_code, device_serial=None):
+    adb_state = "offline" if failure_code == RESULT_STOPPED_DEVICE_OFFLINE else get_adb_state(device_serial=device_serial)
+    needs_transport_recovery = failure_code == RESULT_STOPPED_DEVICE_OFFLINE or adb_state != "device"
+
+    if needs_transport_recovery:
+        counters["adb_reconnect_count"] += 1
+        log_file.write(f"[{now_text()}] adb 传输异常，先尝试 reconnect。\n")
+        log_file.flush()
+        if not try_adb_reconnect(timeout=60, device_serial=device_serial):
+            counters["device_reboot_count"] += 1
+            log_file.write(f"[{now_text()}] adb reconnect 失败，尝试重启设备恢复。\n")
+            log_file.flush()
+            if not reboot_device_and_wait(timeout=240, device_serial=device_serial):
+                return False
+
+    wake_device(device_serial=device_serial)
+    launch_package(package_name, device_serial=device_serial)
+    if not ensure_target_foreground(package_name, counters, log_file, device_serial=device_serial):
+        return False
+    return recover_login_if_needed(login_config, counters, log_file, device_serial=device_serial)
+
 
 def parse_completed_events(output_text, requested_events, return_code):
     matches = EVENTS_INJECTED_PATTERN.findall(output_text or "")
     if matches:
         return min(requested_events, int(matches[-1]))
     return requested_events if return_code == 0 else 0
-
 
 
 def classify_batch_failure(return_code, combined_output, adb_state):
@@ -360,15 +461,12 @@ def classify_batch_failure(return_code, combined_output, adb_state):
     return RESULT_STOPPED_MONKEY_KILLED
 
 
-
 def should_retry_batch(result_code, attempt_number, retry_limit=BATCH_RETRY_LIMIT):
     return result_code == RESULT_STOPPED_MONKEY_KILLED and attempt_number <= retry_limit
 
 
-
 def should_attempt_recovery(result_code, attempt_number, retry_limit=BATCH_RETRY_LIMIT):
     return result_code in (RESULT_STOPPED_MONKEY_KILLED, RESULT_STOPPED_DEVICE_OFFLINE) and attempt_number <= retry_limit
-
 
 
 def tail_text(text, max_lines=120):
@@ -376,8 +474,7 @@ def tail_text(text, max_lines=120):
     return "\n".join(lines[-max_lines:])
 
 
-
-def capture_failure_snapshot(run_dir, batch_index, attempt_number, package_name, combined_output, failure_code):
+def capture_failure_snapshot(run_dir, batch_index, attempt_number, package_name, combined_output, failure_code, device_serial=None):
     snapshot_dir = Path(run_dir) / "snapshots"
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     snapshot_path = snapshot_dir / f"batch-{batch_index:03d}-attempt-{attempt_number}.txt"
@@ -388,8 +485,9 @@ def capture_failure_snapshot(run_dir, batch_index, attempt_number, package_name,
         f"- batch_index: {batch_index}",
         f"- attempt_number: {attempt_number}",
         f"- failure_code: {failure_code}",
-        f"- adb_state: {get_adb_state() or 'unknown'}",
-        f"- foreground_package: {get_foreground_package() or 'unknown'}",
+        f"- device_serial: {device_serial or 'auto'}",
+        f"- adb_state: {get_adb_state(device_serial=device_serial) or 'unknown'}",
+        f"- foreground_package: {get_foreground_package(device_serial=device_serial) or 'unknown'}",
     ]
 
     command_specs = [
@@ -401,12 +499,12 @@ def capture_failure_snapshot(run_dir, batch_index, attempt_number, package_name,
 
     for title, cmd, timeout in command_specs:
         try:
-            result = adb(*cmd, timeout=timeout)
+            result = adb(*cmd, timeout=timeout, device_serial=device_serial)
             text = result.stdout or ""
             if result.stderr:
                 text += "\n[stderr]\n" + result.stderr
             sections.extend(["", f"## {title}", "```text", text.strip() or "<empty>", "```"])
-        except Exception as exc:  # pragma: no cover - defensive path for real devices
+        except Exception as exc:  # pragma: no cover
             sections.extend(["", f"## {title}", "```text", f"<failed: {exc}>", "```"])
 
     sections.extend(["", "## Monkey combined output tail", "```text", tail_text(combined_output, 200) or "<empty>", "```"])
@@ -414,14 +512,14 @@ def capture_failure_snapshot(run_dir, batch_index, attempt_number, package_name,
     return str(snapshot_path)
 
 
-
-def run_monkey_batch(package_name, event_count, throttle, log_file):
-    cmd = [
-        "adb", "shell", "monkey", "-p", package_name,
+def run_monkey_batch(package_name, event_count, throttle, log_file, device_serial=None):
+    cmd = build_adb_command(
+        "shell", "monkey", "-p", package_name,
         "--throttle", str(throttle),
         "--ignore-crashes", "--ignore-timeouts", "--ignore-security-exceptions",
         "-v", str(event_count),
-    ]
+        device_serial=device_serial,
+    )
     started = time.time()
     result = run_cmd(cmd, timeout=max(300, int(event_count * max(throttle, 1) / 1000) + 300))
     stdout = result.stdout or ""
@@ -446,7 +544,6 @@ def run_monkey_batch(package_name, event_count, throttle, log_file):
     }
 
 
-
 def analyze_log_text(log_text):
     result = {name: len(pattern.findall(log_text)) for name, pattern in EXCEPTION_PATTERNS.items()}
     lines = log_text.splitlines()
@@ -463,11 +560,9 @@ def analyze_log_text(log_text):
     return result
 
 
-
 def analyze_log_file(log_path):
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
         return analyze_log_text(f.read())
-
 
 
 def has_app_stability_exception(analysis):
@@ -481,14 +576,12 @@ def has_app_stability_exception(analysis):
     return any(analysis.get(key, 0) > 0 for key in blocking_keys)
 
 
-
 def safe_print(text):
     try:
         print(text)
     except UnicodeEncodeError:
         sys.stdout.buffer.write((str(text) + "\n").encode("utf-8", errors="replace"))
         sys.stdout.flush()
-
 
 
 def build_ai_analysis(summary):
@@ -502,7 +595,7 @@ def build_ai_analysis(summary):
     is_count_mode = summary.get("run_mode") != "duration"
     if is_count_mode and completed < requested:
         findings.append(f"本次仅完成 {completed:,} / {requested:,} 个事件，属于部分完成，需要结合 Monkey 返回码和原始日志确认中断原因。")
-        suggestions.append("优先查看原始 monkey.log 末尾，确认是脚本主动停止、设备断连、登录恢复失败，还是 Monkey 命令异常退出。")
+        suggestions.append("优先查看 monkey.log 末尾，确认是脚本主动停止、设备断连、登录恢复失败，还是 Monkey 命令异常退出。")
 
     if result_code == RESULT_STOPPED_MONKEY_KILLED_AFTER_RETRY:
         findings.append("压测执行器在自动恢复 1 次后仍被系统中断，本次属于工具链失败，不代表 App 已发生 Crash/ANR。")
@@ -512,7 +605,7 @@ def build_ai_analysis(summary):
         suggestions.append("检查 USB 连接、设备供电、adb server 与休眠策略，修复链路稳定性后重新执行压测。")
     elif result_code == RESULT_PASS and summary.get("batch_retry_count", 0) > 0:
         findings.append(f"本次发生 {summary.get('batch_retry_count', 0)} 次 Monkey 中断并已自动恢复，最终仍完成了目标批次。")
-        suggestions.append("建议持续观察是否总在固定时长或固定事件量附近触发恢复，若有固定规律，优先排查 ROM 后台策略或温控。")
+        suggestions.append("建议继续观察是否总在固定时长或固定事件量附近触发恢复，若有固定规律，优先排查 ROM 后台策略或温控。")
 
     if analysis["crash_count"] > 0 or analysis["fatal_count"] > 0:
         findings.append(f"检测到 Crash/Fatal 异常：Crash {analysis['crash_count']} 次，Fatal Exception {analysis['fatal_count']} 次，属于应用级稳定性问题。")
@@ -523,11 +616,11 @@ def build_ai_analysis(summary):
         suggestions.append("结合 ANR trace、logcat 和发生时间点，排查主线程耗时操作、同步锁竞争、数据库/网络/文件 IO。")
 
     if analysis["input_event_eacces_count"] > 0:
-        findings.append(f"检测到 {analysis['input_event_eacces_count']} 次 /dev/input/event* EACCES，属于常见设备权限噪声：通常是非 root 设备上 Monkey 尝试访问输入设备被拒绝，不代表 App 崩溃。")
-        suggestions.append("对 /dev/input/event*: EACCES 可按设备权限噪声归档；若 Crash/ANR 为 0，一般无需修改 App。")
+        findings.append(f"检测到 {analysis['input_event_eacces_count']} 次 /dev/input/event* EACCES，属于常见设备权限噪声，通常不代表 App 崩溃。")
+        suggestions.append("对 /dev/input/event* EACCES 可按设备权限噪声归档；若 Crash/ANR 为 0，一般无需修改 App。")
     elif analysis["io_exception_count"] > 0:
         findings.append(f"检测到 IOException {analysis['io_exception_count']} 次，需要结合异常摘要判断是设备/Monkey 噪声还是 App 文件、网络、资源访问异常。")
-        suggestions.append("如果 IOException 堆栈包含业务包名或资源路径，建议定位到对应读写逻辑并补充异常处理；否则可先归为测试环境噪声观察。")
+        suggestions.append("如果 IOException 堆栈包含业务包名或资源路径，建议定位对应读写逻辑并补充异常处理；否则可先归为测试环境噪声观察。")
 
     foreground_recovery = summary.get("foreground_recovery_count", 0)
     if foreground_recovery > 0:
@@ -555,13 +648,16 @@ def build_ai_analysis(summary):
     return {"status": status, "findings": findings, "suggestions": suggestions}
 
 
-
 def build_markdown_report(summary):
     analysis = summary["analysis"]
     ai = build_ai_analysis(summary)
     snapshot_paths = summary.get("failure_snapshot_paths", [])
+    run_mode_text = "按时长" if summary.get("run_mode") == "duration" else "按事件数"
+    duration_text = f"{summary.get('duration_minutes')} 分钟" if summary.get("duration_minutes") else "未设置"
+    requested_text = summary["requested_events"] if summary.get("run_mode") != "duration" else "按时长模式不固定"
+
     lines = [
-        f"# Android 稳定性巡检报告 — {summary['start_time']}",
+        f"# Android 稳定性巡检报告 - {summary['start_time']}",
         "",
         f"总体状态：**{ai['status']}**",
         "",
@@ -570,10 +666,10 @@ def build_markdown_report(summary):
         f"- 开始时间：{summary['start_time']}",
         f"- 结束时间：{summary['end_time']}",
         f"- 执行时长：{summary['duration_seconds']} 秒",
-        f"- 运行模式：{'按时长' if summary.get('run_mode') == 'duration' else '按事件数'}",
-        f"- 目标测试时长：{summary.get('duration_minutes') or '未设置'} 分钟",
+        f"- 运行模式：{run_mode_text}",
+        f"- 目标测试时长：{duration_text}",
         f"- 设备信息：{summary['device']}",
-        f"- 请求事件数：{summary['requested_events'] if summary.get('run_mode') != 'duration' else '按时长模式不固定'}",
+        f"- 请求事件数：{requested_text}",
         f"- 完成事件数：{summary['completed_events']}",
         f"- 批次大小：{summary['batch_size']}",
         f"- 事件间隔：{summary['throttle']} ms",
@@ -604,6 +700,7 @@ def build_markdown_report(summary):
             lines.append(f"  - `{path}`")
     else:
         lines.append("- 失败快照：无")
+
     lines.extend([
         "",
         "## 异常统计",
@@ -623,6 +720,7 @@ def build_markdown_report(summary):
             lines.extend([f"### 片段 {i}", "```text", snippet, "```", ""])
     else:
         lines.append("未发现异常关键词。")
+
     lines.extend(["", "## AI 异常分析"])
     for finding in ai["findings"]:
         lines.append(f"- {finding}")
@@ -631,7 +729,6 @@ def build_markdown_report(summary):
         lines.append(f"- {suggestion}")
     lines.extend(["", "## 日志文件", f"- `{summary['log_path']}`", ""])
     return "\n".join(lines)
-
 
 
 def write_index(out_dir, run_dir, summary):
@@ -655,25 +752,43 @@ def write_index(out_dir, run_dir, summary):
         f.write(row)
 
 
+def prepare_runtime_args(args):
+    defaults = build_parser().parse_args([])
+    profile = load_profile(args.profile) if getattr(args, "profile", None) else None
+    merged = merge_args_with_profile(args, profile, defaults)
+    if not merged.pkg:
+        raise RuntimeError("必须提供 --pkg，或通过 --profile 载入包含 pkg 的配置。")
+    return merged, profile
+
 
 def run_stability_test(args):
+    args, profile = prepare_runtime_args(args)
+
+    saved_state = None
+    resume_context = None
+    if args.resume:
+        run_dir = Path(args.resume)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        saved_state = load_run_state(run_dir)
+        if profile:
+            validate_resume_profile_match(saved_state, profile)
+        if not args.device and saved_state.get("device_serial"):
+            args.device = saved_state["device_serial"]
+        resume_context = build_resume_context(args, saved_state)
+
     require_adb()
-    get_connected_device()
-    ensure_package_installed(args.pkg)
-    device = get_device_info()
+    selected_device = get_connected_device(args.device)
+    args.device = selected_device
+    ensure_package_installed(args.pkg, device_serial=selected_device)
+    device = get_device_info(device_serial=selected_device)
     login_config = load_login_config(args.login_config)
 
     start = time.time()
     start_text = now_text()
     out_dir = Path(args.out_dir)
-    saved_state = None
-    resume_context = None
 
     if args.resume:
         run_dir = Path(args.resume)
-        run_dir.mkdir(parents=True, exist_ok=True)
-        saved_state = load_run_state(run_dir)
-        resume_context = build_resume_context(args, saved_state)
         out_dir = run_dir.parent
         log_mode = "a"
         completed_events = resume_context["completed_events"]
@@ -690,8 +805,8 @@ def run_stability_test(args):
         log_mode = "w"
         completed_events = 0
         result_text = RESULT_PASS
-        run_mode = "duration" if args.duration_minutes else "count"
-        deadline = start + args.duration_minutes * 60 if args.duration_minutes else None
+        run_mode = "duration" if args.duration_minutes is not None else "count"
+        deadline = start + args.duration_minutes * 60 if args.duration_minutes is not None else None
         batch_index = 0
         requested_events = args.count
         duration_minutes = args.duration_minutes
@@ -718,6 +833,9 @@ def run_stability_test(args):
     def persist_state(last_result):
         state = {
             "package": args.pkg,
+            "device_serial": selected_device,
+            "run_kind": args.run_kind,
+            "profile_key": getattr(args, "profile_key", None),
             "run_mode": run_mode,
             "requested_events": requested_events,
             "completed_events": completed_events,
@@ -739,15 +857,16 @@ def run_stability_test(args):
         else:
             log_file.write(f"=== Monkey Test Start: {start_text} ===\n")
         log_file.write(f"Target: {args.pkg}\n")
+        log_file.write(f"Device Serial: {selected_device}\n")
         log_file.write(f"Events: {requested_events}, Batch: {args.batch_size}, Throttle: {args.throttle}ms\n")
         log_file.write(f"Device: {device}\n\n")
         persist_state(result_text)
-        wake_device()
+        wake_device(device_serial=selected_device)
         if args.launch:
-            launch_package(args.pkg)
-        ensure_target_foreground(args.pkg, counters, log_file)
+            launch_package(args.pkg, device_serial=selected_device)
+        ensure_target_foreground(args.pkg, counters, log_file, device_serial=selected_device)
 
-        if not recover_login_if_needed(login_config, counters, log_file):
+        if not recover_login_if_needed(login_config, counters, log_file, device_serial=selected_device):
             result_text = RESULT_STOPPED_LOGIN_FAILED
             persist_state(result_text)
         else:
@@ -763,7 +882,7 @@ def run_stability_test(args):
                     log_file.write(
                         f"\n=== Batch Start: index={batch_index}, attempt={attempt_number}, completed={completed_events}, next={remaining_events} ===\n"
                     )
-                    batch_result = run_monkey_batch(args.pkg, remaining_events, args.throttle, log_file)
+                    batch_result = run_monkey_batch(args.pkg, remaining_events, args.throttle, log_file, device_serial=selected_device)
                     final_rc = batch_result["return_code"]
                     batch_completed += batch_result["completed_events"]
                     completed_events += batch_result["completed_events"]
@@ -775,7 +894,7 @@ def run_stability_test(args):
                     failure_code = classify_batch_failure(
                         batch_result["return_code"],
                         batch_result["combined_output"],
-                        get_adb_state(),
+                        get_adb_state(device_serial=selected_device),
                     )
                     snapshot_path = capture_failure_snapshot(
                         run_dir,
@@ -784,6 +903,7 @@ def run_stability_test(args):
                         args.pkg,
                         batch_result["combined_output"],
                         failure_code,
+                        device_serial=selected_device,
                     )
                     failure_snapshot_paths.append(snapshot_path)
                     persist_state(failure_code)
@@ -795,7 +915,14 @@ def run_stability_test(args):
                         )
                         log_file.flush()
                         login_failures_before = counters["login_failure_count"]
-                        if not attempt_failure_recovery(args.pkg, login_config, counters, log_file, failure_code):
+                        if not attempt_failure_recovery(
+                            args.pkg,
+                            login_config,
+                            counters,
+                            log_file,
+                            failure_code,
+                            device_serial=selected_device,
+                        ):
                             result_text = (
                                 RESULT_STOPPED_LOGIN_FAILED
                                 if counters["login_failure_count"] > login_failures_before
@@ -812,24 +939,6 @@ def run_stability_test(args):
                             break
                         continue
 
-                    if False and should_retry_batch(failure_code, attempt_number, BATCH_RETRY_LIMIT):
-                        counters["batch_retry_count"] += 1
-                        log_file.write(
-                            f"[{now_text()}] 第 {batch_index} 批 attempt {attempt_number} 失败（{failure_code}），已完成 {batch_completed}/{batch_target} 个事件，重启 App 后重试剩余 {max(batch_target - batch_completed, 0)} 个事件。\n"
-                        )
-                        log_file.flush()
-                        wake_device()
-                        launch_package(args.pkg)
-                        ensure_target_foreground(args.pkg, counters, log_file)
-                        if not recover_login_if_needed(login_config, counters, log_file):
-                            result_text = RESULT_STOPPED_LOGIN_FAILED
-                            stop_requested = True
-                            break
-                        attempt_number += 1
-                        if batch_completed >= batch_target:
-                            break
-                        continue
-
                     result_text = (
                         RESULT_STOPPED_MONKEY_KILLED_AFTER_RETRY
                         if failure_code == RESULT_STOPPED_MONKEY_KILLED
@@ -842,8 +951,8 @@ def run_stability_test(args):
                 if stop_requested:
                     break
 
-                ensure_target_foreground(args.pkg, counters, log_file)
-                if not recover_login_if_needed(login_config, counters, log_file):
+                ensure_target_foreground(args.pkg, counters, log_file, device_serial=selected_device)
+                if not recover_login_if_needed(login_config, counters, log_file, device_serial=selected_device):
                     result_text = RESULT_STOPPED_LOGIN_FAILED
                     persist_state(result_text)
                     break
@@ -888,18 +997,19 @@ def run_stability_test(args):
     return 0 if result_text == RESULT_PASS else 2
 
 
-
 def build_parser():
     parser = argparse.ArgumentParser(description="Android 夜间 Monkey 稳定性压测工具")
-    parser.add_argument("--pkg", required=True, help="目标 App 包名")
+    parser.add_argument("--pkg", help="目标 App 包名")
+    parser.add_argument("--device", help="目标设备 serial；未指定时沿用 profile 或退回首个在线设备")
+    parser.add_argument("--profile", help="配置 key 或 JSON 路径，例如 ABC123__com.demo.app__nightly")
     parser.add_argument("--count", type=int, default=50000, help="Monkey 总事件数；未设置 --duration-minutes 时生效")
     parser.add_argument("--duration-minutes", type=float, help="按时长运行，单位分钟；设置后优先于 --count")
     parser.add_argument("--batch-size", type=int, default=1000, help="每批 Monkey 事件数")
     parser.add_argument("--throttle", type=int, default=300, help="事件间隔，单位 ms")
     parser.add_argument("--login-config", help="登录恢复配置 JSON 路径")
-    parser.add_argument("--out-dir", default=".workbuddy/monkey_reports", help="报告输出目录")
+    parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR, help="报告输出目录")
     parser.add_argument("--resume", help="从已有运行目录恢复，例如 .workbuddy/monkey_reports/<run_name>")
-    parser.add_argument("--launch", action=argparse.BooleanOptionalAction, default=True, help="测试前启动目标 App")
+    parser.add_argument("--launch", action=argparse.BooleanOptionalAction, default=True, help="测试前是否启动目标 App")
     return parser
 
 

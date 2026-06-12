@@ -2,6 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,6 +150,100 @@ class MonkeyRunnerPureLogicTests(unittest.TestCase):
         self.assertEqual(args.count, 50000)
         self.assertIsNone(args.duration_minutes)
 
+    def test_build_profile_key_joins_device_package_and_run_kind(self):
+        profile_key = monkey_runner.build_profile_key("ABC123456", "com.demo.app", "nightly")
+
+        self.assertEqual(profile_key, "ABC123456__com.demo.app__nightly")
+
+    def test_parse_adb_devices_output_returns_only_usable_devices(self):
+        adb_output = """List of devices attached
+ABC123456 device product:husky model:Pixel_8_Pro device:husky transport_id:1
+XYZ000000 offline transport_id:2
+emulator-5554 device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:3
+"""
+
+        devices = monkey_runner.parse_adb_devices_output(adb_output)
+
+        self.assertEqual(devices, [
+            {
+                "serial": "ABC123456",
+                "state": "device",
+                "label": "Pixel 8 Pro",
+                "raw": "ABC123456 device product:husky model:Pixel_8_Pro device:husky transport_id:1",
+            },
+            {
+                "serial": "emulator-5554",
+                "state": "device",
+                "label": "sdk gphone64 x86 64",
+                "raw": "emulator-5554 device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:3",
+            },
+        ])
+
+    def test_adb_includes_selected_device_serial_when_provided(self):
+        with mock.patch.object(monkey_runner, "run_cmd", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run_cmd:
+            monkey_runner.adb("shell", "getprop", "ro.product.model", device_serial="ABC123456", timeout=45)
+
+        run_cmd.assert_called_once_with(["adb", "-s", "ABC123456", "shell", "getprop", "ro.product.model"], timeout=45)
+
+    def test_profile_path_from_key_uses_workbuddy_profile_directory(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = monkey_runner.resolve_profile_path(
+                "ABC123456__com.demo.app__nightly",
+                profiles_root=Path(tmpdir),
+            )
+
+        self.assertEqual(path, Path(tmpdir) / "ABC123456__com.demo.app__nightly.json")
+
+    def test_save_and_load_profile_roundtrip(self):
+        profile = {
+            "profile_key": "ABC123456__com.demo.app__nightly",
+            "device_serial": "ABC123456",
+            "device_label": "Pixel 8 Pro",
+            "pkg": "com.demo.app",
+            "run_kind": "nightly",
+            "duration_minutes": 120,
+            "batch_size": 1000,
+            "throttle": 300,
+            "out_dir": ".workbuddy/monkey_reports",
+            "launch": True,
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profiles_root = Path(tmpdir) / "profiles"
+            saved_path = monkey_runner.save_profile(profile, profiles_root=profiles_root)
+            loaded = monkey_runner.load_profile(saved_path, profiles_root=profiles_root)
+
+        self.assertEqual(saved_path, profiles_root / "ABC123456__com.demo.app__nightly.json")
+        self.assertEqual(loaded, profile)
+
+    def test_merge_config_prefers_explicit_cli_values_over_profile(self):
+        profile = {
+            "profile_key": "ABC123456__com.demo.app__nightly",
+            "device_serial": "ABC123456",
+            "pkg": "com.demo.app",
+            "run_kind": "nightly",
+            "duration_minutes": 120,
+            "batch_size": 1000,
+            "throttle": 300,
+            "out_dir": ".workbuddy/monkey_reports",
+            "launch": True,
+        }
+        defaults = monkey_runner.build_parser().parse_args(["--pkg", "placeholder.pkg"])
+        cli_args = monkey_runner.build_parser().parse_args([
+            "--pkg", "placeholder.pkg",
+            "--profile", "ABC123456__com.demo.app__nightly",
+            "--throttle", "500",
+        ])
+
+        merged = monkey_runner.merge_args_with_profile(cli_args, profile, defaults)
+
+        self.assertEqual(merged.pkg, "com.demo.app")
+        self.assertEqual(merged.device, "ABC123456")
+        self.assertEqual(merged.duration_minutes, 120)
+        self.assertEqual(merged.throttle, 500)
+        self.assertEqual(merged.batch_size, 1000)
+        self.assertEqual(merged.out_dir, ".workbuddy/monkey_reports")
+
     def test_build_report_contains_core_summary_fields(self):
         summary = {
             "package": "com.example.app",
@@ -211,6 +306,16 @@ class MonkeyRunnerResumeAndRecoveryTests(unittest.TestCase):
 
         self.assertEqual(args.resume, "C:/tmp/existing-run")
 
+    def test_parser_accepts_device_and_profile_arguments(self):
+        args = monkey_runner.build_parser().parse_args([
+            "--pkg", "com.example.app",
+            "--device", "ABC123456",
+            "--profile", "ABC123456__com.example.app__nightly",
+        ])
+
+        self.assertEqual(args.device, "ABC123456")
+        self.assertEqual(args.profile, "ABC123456__com.example.app__nightly")
+
     def test_save_and_load_run_state_roundtrip(self):
         state = {
             "package": "com.example.app",
@@ -252,6 +357,35 @@ class MonkeyRunnerResumeAndRecoveryTests(unittest.TestCase):
         self.assertEqual(context["remaining_events"], 38000)
         self.assertEqual(context["batch_index"], 12)
 
+    def test_validate_resume_profile_match_allows_same_target(self):
+        profile = {
+            "device_serial": "ABC123456",
+            "pkg": "com.example.app",
+            "run_kind": "nightly",
+        }
+        saved_state = {
+            "package": "com.example.app",
+            "device_serial": "ABC123456",
+            "run_kind": "nightly",
+        }
+
+        monkey_runner.validate_resume_profile_match(saved_state, profile)
+
+    def test_validate_resume_profile_match_rejects_different_target(self):
+        profile = {
+            "device_serial": "ABC123456",
+            "pkg": "com.example.app",
+            "run_kind": "nightly",
+        }
+        saved_state = {
+            "package": "com.other.app",
+            "device_serial": "XYZ000000",
+            "run_kind": "smoke",
+        }
+
+        with self.assertRaises(ValueError):
+            monkey_runner.validate_resume_profile_match(saved_state, profile)
+
     def test_attempt_failure_recovery_prefers_reconnect_before_reboot(self):
         counters = {
             "adb_reconnect_count": 0,
@@ -276,15 +410,16 @@ class MonkeyRunnerResumeAndRecoveryTests(unittest.TestCase):
                 counters,
                 log_file,
                 monkey_runner.RESULT_STOPPED_DEVICE_OFFLINE,
+                device_serial="ABC123456",
             )
 
         self.assertTrue(recovered)
-        reconnect.assert_called_once()
+        reconnect.assert_called_once_with(timeout=60, device_serial="ABC123456")
         reboot.assert_not_called()
-        wake_device.assert_called_once()
-        launch_package.assert_called_once_with("com.example.app")
-        ensure_foreground.assert_called_once()
-        recover_login.assert_called_once()
+        wake_device.assert_called_once_with(device_serial="ABC123456")
+        launch_package.assert_called_once_with("com.example.app", device_serial="ABC123456")
+        ensure_foreground.assert_called_once_with("com.example.app", counters, log_file, device_serial="ABC123456")
+        recover_login.assert_called_once_with(None, counters, log_file, device_serial="ABC123456")
         self.assertEqual(counters["adb_reconnect_count"], 1)
         self.assertEqual(counters["device_reboot_count"], 0)
 
@@ -312,15 +447,16 @@ class MonkeyRunnerResumeAndRecoveryTests(unittest.TestCase):
                 counters,
                 log_file,
                 monkey_runner.RESULT_STOPPED_DEVICE_OFFLINE,
+                device_serial="ABC123456",
             )
 
         self.assertTrue(recovered)
-        reconnect.assert_called_once()
-        reboot.assert_called_once()
-        wake_device.assert_called_once()
-        launch_package.assert_called_once_with("com.example.app")
-        ensure_foreground.assert_called_once()
-        recover_login.assert_called_once()
+        reconnect.assert_called_once_with(timeout=60, device_serial="ABC123456")
+        reboot.assert_called_once_with(timeout=240, device_serial="ABC123456")
+        wake_device.assert_called_once_with(device_serial="ABC123456")
+        launch_package.assert_called_once_with("com.example.app", device_serial="ABC123456")
+        ensure_foreground.assert_called_once_with("com.example.app", counters, log_file, device_serial="ABC123456")
+        recover_login.assert_called_once_with(None, counters, log_file, device_serial="ABC123456")
         self.assertEqual(counters["adb_reconnect_count"], 1)
         self.assertEqual(counters["device_reboot_count"], 1)
 
